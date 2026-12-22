@@ -4,6 +4,7 @@ obj/
 *.user
 *.suo
 sample.mp4
+sample-h265.mp4
 publish/
 artifacts/
 *.zip

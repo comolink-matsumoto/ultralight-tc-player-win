@@ -40,7 +40,7 @@
                 BorderBrush="#2B3035"
                 BorderThickness="1"
                 Background="#050607">
-            <Grid>
+            <Grid x:Name="VideoSurface">
                 <MediaElement x:Name="Player"
                               LoadedBehavior="Manual"
                               UnloadedBehavior="Manual"
@@ -187,6 +187,7 @@
                           Height="30"
                           VerticalContentAlignment="Center">
                     <ComboBoxItem Content="Cut" />
+                    <ComboBoxItem Content="Encode" />
                     <ComboBoxItem Content="GIF" />
                 </ComboBox>
             </StackPanel>
@@ -231,6 +232,41 @@
                          HorizontalContentAlignment="Right"
                          VerticalContentAlignment="Center"
                          FontFamily="Cascadia Mono, Consolas" />
+            </StackPanel>
+
+            <StackPanel x:Name="EncodeOptionsPanel"
+                        Grid.Column="1"
+                        Orientation="Horizontal"
+                        Margin="18,0,0,0"
+                        Visibility="Collapsed">
+                <TextBlock Text="CRF"
+                           Margin="0,0,8,0"
+                           Foreground="#AAB3BC" />
+                <TextBox x:Name="EncodeCrfTextBox"
+                         Width="54"
+                         Height="30"
+                         Text="36"
+                         ToolTip="H.265 CRF (0–51)"
+                         HorizontalContentAlignment="Right"
+                         VerticalContentAlignment="Center"
+                         FontFamily="Cascadia Mono, Consolas" />
+                <TextBlock Text="Preset"
+                           Margin="18,0,8,0"
+                           Foreground="#AAB3BC" />
+                <ComboBox x:Name="EncodePresetComboBox"
+                          Width="112"
+                          Height="30"
+                          VerticalContentAlignment="Center">
+                    <ComboBoxItem Content="ultrafast" />
+                    <ComboBoxItem Content="superfast" />
+                    <ComboBoxItem Content="veryfast" />
+                    <ComboBoxItem Content="faster" />
+                    <ComboBoxItem Content="fast" />
+                    <ComboBoxItem Content="medium" />
+                    <ComboBoxItem Content="slow" />
+                    <ComboBoxItem Content="slower" />
+                    <ComboBoxItem Content="veryslow" />
+                </ComboBox>
             </StackPanel>
         </Grid>
 

@@ -44,6 +44,7 @@
 - **ffmpegコマンド生成**:
   - IN / OUTが揃ったら、ffmpeg切り出しコマンドを生成する。
   - IN / OUTからGIF生成用ffmpegコマンドも生成する。
+  - IN / OUTからH.265専用の再エンコード用ffmpegコマンド（Encode）も生成する。
   - コマンド欄は常時表示する。
   - コマンドはコピーできればよく、MVPではアプリ内でffmpegを実行しない。
 - **最小限のコントロール**:
@@ -255,6 +256,20 @@ ffmpeg -ss 00:00:10.000 -to 00:00:25.000 -i "C:\Videos\sample.mp4" -c copy "C:\V
 ffmpeg -ss 00:00:10.000 -to 00:00:25.000 -i "C:\Videos\sample.mp4" -filter_complex "[0:v]fps=12,scale=640:-2:flags=lanczos,split[a][b];[a]palettegen=max_colors=216:reserve_transparent=0[p];[b][p]paletteuse" -an -loop 0 "C:\Videos\sample_216.gif"
 ```
 
+### 8.2 H.265 Encodeコマンド仕様
+
+- `Command` は `Cut / Encode / GIF` とし、既存のCutとGIF仕様を維持する。
+- EncodeはH.265（`libx265`）専用とし、入力コーデックにかかわらずH.265へ再エンコードするコマンドを生成する。コーデック選択UIは設けない。
+- CRFはテキストボックスで整数 `0`〜`51` を指定し、初期値は `36` とする。空欄・非整数・範囲外ではCopyを無効にする。入力値は自動補正しない。
+- Presetは `ultrafast / superfast / veryfast / faster / fast / medium / slow / slower / veryslow` から指定し、初期値は `medium` とする。
+- IN / OUTが揃い、OUTがINより後で、有効なCRFとPresetが指定された場合だけコマンドを生成・コピー可能にする。
+- 音声は `-c:a copy`、出力はソースと同じフォルダの `source-encoded.mp4` とする。MOV入力は `source-encoded.mov` としてコンテナを維持する。M4V入力はHEVC非対応のiPod muxerを避けるためMP4出力とする。`-n` / `-y` は付与せず、上書き確認はffmpeg側に任せる。
+- アプリ内でffmpegを実行せず、コマンド生成とコピーのみとする。画質と容量は再エンコード設定・素材に依存する。
+
+```powershell
+ffmpeg -ss 00:00:10.000 -to 00:00:25.000 -i "C:\Videos\sample.mp4" -c:v libx265 -crf 36 -preset medium -c:a copy "C:\Videos\sample-encoded.mp4"
+```
+
 ## 9. 対応ファイル形式
 
 ### 9.1 初期対応
@@ -268,6 +283,10 @@ ffmpeg -ss 00:00:10.000 -to 00:00:25.000 -i "C:\Videos\sample.mp4" -filter_compl
 - H.264のmp4を最優先対象とする。
 - H.265 / HEVCは必須要件ではない。
 - HEVC再生には、Windows環境側のHEVCデコーダーやGPU / ドライバー状態の影響を受ける可能性がある。
+- 拡張対応としてH.265 / HEVCを追加する。H.264の既存MediaElement再生は維持し、HEVCメタデータを検出した場合にのみ、インストール済みの64bit版VLC 3.xのLibVLC APIを利用する。
+- VLCが利用できない場合は既存Windows再生基盤を試し、再生不可の場合はエラーを表示する。VLCの同梱や有料コーデックの購入は前提にしない。
+- HEVCでも同じUI、FPS、タイムコード、フレーム移動、IN / OUT、Cut / Encode / GIFコマンド生成を利用できるようにする。シークは確認用途の目安とし、厳密なフレーム一致は必須としない。
+- HEVCのコーデック判別はMP4 / MOV / M4Vの内部メタデータを利用し、ffmpeg / ffprobeプロセスを起動しない。
 - 有料ライブラリや有料コーデックを前提にした実装は初期版では採用しない。
 
 ## 10. 初期版でやらないこと
@@ -289,6 +308,8 @@ ffmpeg -ss 00:00:10.000 -to 00:00:25.000 -i "C:\Videos\sample.mp4" -filter_compl
 ## 11. 開発時の検証項目
 
 - H.264のmp4動画が再生できるか。
+- H.265のmp4動画をインストール済みVLCで再生し、H.264と交互に開いても再生・操作・コマンド生成が維持されるか。
+- VLC未導入時もH.264再生を維持し、HEVCのWindows再生が不可の場合はエラーを表示できるか。
 - CPU使用率が高すぎないか。
 - GPUデコードが有効になっているか。
 - 23.976 / 29.97 / 59.94 fpsの動画でタイムコード表示が破綻しないか。
@@ -298,6 +319,7 @@ ffmpeg -ss 00:00:10.000 -to 00:00:25.000 -i "C:\Videos\sample.mp4" -filter_compl
 - `Delete` でIN / OUTを両方クリアできるか。
 - `Clear In` / `Clear Out` / `Clear All` が期待通りに動作するか。
 - IN / OUTが揃った時だけffmpegコマンドが生成され、コピーできるか。
+- EncodeでH.265固定、CRF初期値36・整数0〜51、Preset初期値medium、`source-encoded.mp4`（MOV入力は `.mov`）の出力、設定変更時のコマンド更新、不正入力時のCopy無効化を確認する。
 - 出力ファイル名が `source-cut.ext` として動的に生成されるか。
 - GIF生成コマンドで、出力ファイル名が `source_{colors}.gif` として動的に生成されるか。
 - GIF FPSが整数 `1` から `30` までに制限され、初期値が `12` になるか。

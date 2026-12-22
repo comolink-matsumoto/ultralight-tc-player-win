@@ -6,6 +6,8 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using System.Windows.Forms.Integration;
+using Forms = System.Windows.Forms;
 
 namespace UltraLightTCPlayer;
 
@@ -18,6 +20,9 @@ public partial class MainWindow : Window
     private const int DefaultGifColors = 216;
     private const int MinGifColors = 4;
     private const int MaxGifColors = 256;
+    private const int MinEncodeCrf = 0;
+    private const int MaxEncodeCrf = 51;
+    private const int DefaultEncodePresetIndex = 5;
 
     private readonly DispatcherTimer _timer;
     private string? _sourcePath;
@@ -31,6 +36,30 @@ public partial class MainWindow : Window
     private bool _isMuted;
     private int _mediaLoadVersion;
     private double _lastVolume = 0.8;
+    private VlcPlayback? _vlc;
+    private WindowsFormsHost? _vlcHost;
+    private bool _isHevc;
+    private bool _vlcReady;
+    private string? _vlcFailure;
+    private TimeSpan? _seekTarget;
+    private long _seekUntil;
+
+    private TimeSpan PlaybackPosition
+    {
+        get
+        {
+            if (_vlc is null) return Player.Position;
+            if (_vlc.PlaybackState == VlcPlayback.State.Ended && _duration.HasValue) return _duration.Value;
+            var position = TimeSpan.FromMilliseconds(_vlc.Time);
+            if (_seekTarget is { } target)
+            {
+                if (Math.Abs((position - target).TotalMilliseconds) <= 1000 / _fps || Environment.TickCount64 >= _seekUntil)
+                    _seekTarget = null;
+                else return target;
+            }
+            return position;
+        }
+    }
 
     public MainWindow()
     {
@@ -38,8 +67,11 @@ public partial class MainWindow : Window
 
         CommandModeComboBox.SelectedIndex = 0;
         GifWidthComboBox.SelectedIndex = DefaultGifWidthIndex;
+        EncodePresetComboBox.SelectedIndex = DefaultEncodePresetIndex;
         CommandModeComboBox.SelectionChanged += CommandOptions_Changed;
         GifWidthComboBox.SelectionChanged += CommandOptions_Changed;
+        EncodePresetComboBox.SelectionChanged += CommandOptions_Changed;
+        EncodeCrfTextBox.TextChanged += (_, _) => UpdateMarkerUi();
         GifFpsTextBox.TextChanged += GifFpsTextBox_TextChanged;
         GifFpsTextBox.LostFocus += GifFpsTextBox_LostFocus;
         GifColorsTextBox.TextChanged += GifColorsTextBox_TextChanged;
@@ -52,7 +84,7 @@ public partial class MainWindow : Window
         {
             Interval = TimeSpan.FromMilliseconds(80)
         };
-        _timer.Tick += (_, _) => UpdatePlaybackUi();
+        _timer.Tick += (_, _) => { UpdateVlcState(); UpdatePlaybackUi(); };
         _timer.Start();
     }
 
@@ -76,6 +108,13 @@ public partial class MainWindow : Window
 
     private void Window_KeyDown(object sender, KeyEventArgs e)
     {
+        // While editing an option, don't turn caret movement or Delete into playback/marker actions.
+        if (Keyboard.FocusedElement is TextBox { IsReadOnly: false }
+            && !(e.Key == Key.O && Keyboard.Modifiers.HasFlag(ModifierKeys.Control)))
+        {
+            return;
+        }
+
         switch (e.Key)
         {
             case Key.O when Keyboard.Modifiers.HasFlag(ModifierKeys.Control):
@@ -131,6 +170,12 @@ public partial class MainWindow : Window
 
     private void Player_MediaOpened(object sender, RoutedEventArgs e)
     {
+        if (_vlc is not null || _sourcePath is null) return;
+        if (_isHevc && !Player.HasVideo)
+        {
+            PlaybackFailed("H.265の映像を再生できません。64bit版VLC 3.xを確認してください。" + _vlcFailure);
+            return;
+        }
         if (Player.NaturalDuration.HasTimeSpan)
         {
             _duration = Player.NaturalDuration.TimeSpan;
@@ -148,13 +193,13 @@ public partial class MainWindow : Window
 
     private void Player_MediaEnded(object sender, RoutedEventArgs e)
     {
-        Pause();
+        if (_vlc is null) Pause();
     }
 
     private void Player_MediaFailed(object sender, ExceptionRoutedEventArgs e)
     {
-        Pause();
-        MessageBox.Show(this, e.ErrorException.Message, "Media open failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+        if (_vlc is null && _sourcePath is not null)
+            PlaybackFailed((_isHevc ? "H.265の再生に失敗しました。64bit版VLC 3.xまたはWindowsのHEVC対応を確認してください。\n" : "") + _vlcFailure + "\n" + e.ErrorException.Message);
     }
 
     private void SeekSlider_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -190,6 +235,7 @@ public partial class MainWindow : Window
         }
 
         Player.Volume = e.NewValue;
+        _vlc?.SetVolume(e.NewValue);
         if (e.NewValue > 0)
         {
             _lastVolume = e.NewValue;
@@ -281,7 +327,11 @@ public partial class MainWindow : Window
             return;
         }
 
+        CloseVlc();
+        Player.Close();
         _sourcePath = path;
+        _isHevc = VideoCodec.IsHevc(path);
+        _vlcFailure = null;
         _duration = null;
         _inPoint = null;
         _outPoint = null;
@@ -289,11 +339,16 @@ public partial class MainWindow : Window
         _isPlaying = false;
         var loadVersion = ++_mediaLoadVersion;
         SeekSlider.Value = 0;
+        SeekSlider.Maximum = 1;
+        CurrentTimecodeText.Text = "00:00:00:00";
+        FpsText.Text = "FPS --";
         DurationTimecodeText.Text = "--:--:--:--";
         PlayPauseButton.Content = "Play";
         Title = $"UltraLight TC Player - {Path.GetFileName(path)}";
-        Player.Source = new Uri(path);
         UpdateMarkerUi();
+
+        if (_isHevc && TryOpenVlc(path)) return;
+        Player.Source = new Uri(path);
 
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
         {
@@ -323,14 +378,20 @@ public partial class MainWindow : Window
 
     private void Play()
     {
-        Player.Play();
+        if (_vlc is not null)
+        {
+            _seekTarget = null;
+            if (!_vlc.Play()) { PlaybackFailed("VLCで動画を再生できません。"); return; }
+        }
+        else Player.Play();
         _isPlaying = true;
         PlayPauseButton.Content = "Pause";
     }
 
     private void Pause()
     {
-        Player.Pause();
+        if (_vlc is not null) _vlc.Pause();
+        else Player.Pause();
         _isPlaying = false;
         PlayPauseButton.Content = "Play";
     }
@@ -343,14 +404,23 @@ public partial class MainWindow : Window
         }
 
         Pause();
-        var next = Player.Position + TimeSpan.FromSeconds(direction / _fps);
+        var next = PlaybackPosition + TimeSpan.FromSeconds(direction / _fps);
         SeekTo(ClampPosition(next));
         UpdatePlaybackUi();
     }
 
     private void SeekTo(TimeSpan position)
     {
-        Player.Position = ClampPosition(position);
+        if (_sourcePath is null) return;
+        position = ClampPosition(position);
+        if (_vlc is not null)
+        {
+            if (!_vlcReady) return;
+            _seekTarget = position;
+            _seekUntil = Environment.TickCount64 + 750;
+            _vlc.Time = (long)Math.Round(position.TotalMilliseconds);
+        }
+        else Player.Position = position;
         UpdatePlaybackUi();
     }
 
@@ -376,7 +446,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        _inPoint = Player.Position;
+        if (_vlc is not null && !_vlcReady) return;
+        _inPoint = PlaybackPosition;
         _selectedMarker = MarkerSelection.In;
         UpdateMarkerUi();
     }
@@ -388,7 +459,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        _outPoint = Player.Position;
+        if (_vlc is not null && !_vlcReady) return;
+        _outPoint = PlaybackPosition;
         _selectedMarker = MarkerSelection.Out;
         UpdateMarkerUi();
     }
@@ -423,13 +495,131 @@ public partial class MainWindow : Window
             return;
         }
 
-        var position = Player.Position;
+        var position = PlaybackPosition;
         CurrentTimecodeText.Text = FormatTimecode(position);
 
         if (!_isSeeking)
         {
             SeekSlider.Value = Math.Min(SeekSlider.Maximum, Math.Max(SeekSlider.Minimum, position.TotalSeconds));
         }
+    }
+
+    private bool TryOpenVlc(string path)
+    {
+        try
+        {
+            if (VlcPlayback.InstallationPath is null) return false;
+            var panel = new Forms.Panel { BackColor = System.Drawing.Color.Black, AllowDrop = true, TabStop = false };
+            panel.DragEnter += (_, e) => e.Effect = e.Data?.GetDataPresent(Forms.DataFormats.FileDrop) == true
+                ? Forms.DragDropEffects.Copy : Forms.DragDropEffects.None;
+            panel.DragDrop += (_, e) =>
+            {
+                if (e.Data?.GetData(Forms.DataFormats.FileDrop) is string[] files && files.Length > 0)
+                    Dispatcher.BeginInvoke(() => OpenVideo(files[0]));
+            };
+            panel.MouseDown += (_, _) => Keyboard.Focus(this);
+            _vlcHost = new WindowsFormsHost { Child = panel, Focusable = false };
+            Player.Visibility = Visibility.Collapsed;
+            DropHintText.Visibility = Visibility.Collapsed;
+            VideoSurface.Children.Add(_vlcHost);
+            VideoSurface.UpdateLayout();
+            _vlc = new VlcPlayback(panel.Handle);
+            _vlc.Open(path);
+            _vlc.SetVolume(VolumeSlider.Value);
+            if (!_vlc.Play()) throw new InvalidOperationException("VLCで動画を再生できません。");
+            _isPlaying = true;
+            PlayPauseButton.Content = "Pause";
+            Keyboard.Focus(this);
+            return true;
+        }
+        catch (Exception e)
+        {
+            _vlcFailure = "\nVLC: " + e.Message;
+            CloseVlc();
+            return false; // Try the original Windows player when available.
+        }
+    }
+
+    private void UpdateVlcState()
+    {
+        if (_vlc is null) return;
+        var state = _vlc.PlaybackState;
+        if (state == VlcPlayback.State.Error)
+        {
+            PlaybackFailed("VLCでH.265動画の再生に失敗しました。");
+            return;
+        }
+        if (state == VlcPlayback.State.Playing || state == VlcPlayback.State.Paused)
+        {
+            var length = _vlc.Length;
+            if (length > 0 && !_vlcReady)
+            {
+                _duration = TimeSpan.FromMilliseconds(length);
+                SeekSlider.Maximum = _duration.Value.TotalSeconds;
+                _fps = SnapFrameRate(TryReadFrameRate(_sourcePath) ?? 30.0);
+                _vlcReady = true;
+                _vlc.SetVolume(VolumeSlider.Value);
+                FpsText.Text = $"FPS {_fps:0.###}";
+                DurationTimecodeText.Text = FormatTimecode(_duration.Value);
+            }
+            var rate = _vlc.FrameRate;
+            if (_vlcReady && rate > 0 && double.IsFinite(rate) && Math.Abs(rate - _fps) > 0.001)
+            {
+                var snapped = SnapFrameRate(rate);
+                _fps = Math.Abs(rate - snapped) < 0.05 ? snapped : rate;
+                FpsText.Text = $"FPS {_fps:0.###}";
+                DurationTimecodeText.Text = FormatTimecode(_duration!.Value);
+                UpdateMarkerUi();
+            }
+        }
+        if (state is VlcPlayback.State.Ended or VlcPlayback.State.Stopped)
+        {
+            _isPlaying = false;
+            PlayPauseButton.Content = "Play";
+        }
+    }
+
+    private void CloseVlc()
+    {
+        _vlc?.Dispose();
+        _vlc = null;
+        _vlcReady = false;
+        _seekTarget = null;
+        if (_vlcHost is not null)
+        {
+            VideoSurface.Children.Remove(_vlcHost);
+            _vlcHost.Dispose();
+            _vlcHost = null;
+        }
+        Player.Visibility = Visibility.Visible;
+    }
+
+    private void PlaybackFailed(string message)
+    {
+        _sourcePath = null;
+        ++_mediaLoadVersion;
+        CloseVlc();
+        Player.Close();
+        _isPlaying = false;
+        PlayPauseButton.Content = "Play";
+        DropHintText.Visibility = Visibility.Visible;
+        _duration = null;
+        CurrentTimecodeText.Text = "00:00:00:00";
+        DurationTimecodeText.Text = "--:--:--:--";
+        FpsText.Text = "FPS --";
+        SeekSlider.Value = 0;
+        ClearAllMarkers();
+        Title = "UltraLight TC Player";
+        MessageBox.Show(this, message, "Media open failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
+
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        base.OnClosing(e);
+        if (e.Cancel) return;
+        _timer.Stop();
+        CloseVlc();
+        Player.Close();
     }
 
     private void UpdateMarkerUi()
@@ -461,9 +651,12 @@ public partial class MainWindow : Window
             return ("OUTはINより後ろに設定してください", false);
         }
 
-        return GetSelectedCommandMode() == FfmpegCommandMode.Gif
-            ? BuildGifCommand()
-            : BuildCutCommand();
+        return GetSelectedCommandMode() switch
+        {
+            FfmpegCommandMode.Encode => BuildEncodeCommand(),
+            FfmpegCommandMode.Gif => BuildGifCommand(),
+            _ => BuildCutCommand()
+        };
     }
 
     private (string message, bool canCopy) BuildCutCommand()
@@ -512,25 +705,63 @@ public partial class MainWindow : Window
         return (command, true);
     }
 
+    private (string message, bool canCopy) BuildEncodeCommand()
+    {
+        if (_sourcePath is null || !_inPoint.HasValue || !_outPoint.HasValue)
+        {
+            return (GetWaitingCommandMessage(), false);
+        }
+
+        if (!int.TryParse(EncodeCrfTextBox.Text.Trim(), out var crf) || crf < MinEncodeCrf || crf > MaxEncodeCrf)
+        {
+            return ($"CRFは{MinEncodeCrf}〜{MaxEncodeCrf}の整数で指定してください", false);
+        }
+
+        if (EncodePresetComboBox.SelectedItem is not ComboBoxItem { Content: string preset })
+        {
+            return ("Presetを選択してください", false);
+        }
+
+        var directory = Path.GetDirectoryName(_sourcePath) ?? "";
+        var name = Path.GetFileNameWithoutExtension(_sourcePath);
+        var extension = Path.GetExtension(_sourcePath);
+        // FFmpeg selects the iPod muxer for .m4v, which does not accept HEVC.
+        var outputExtension = extension.Equals(".mov", StringComparison.OrdinalIgnoreCase) ? extension : ".mp4";
+        var outputPath = Path.Combine(directory, $"{name}-encoded{outputExtension}");
+        var command = $"ffmpeg -ss {FormatFfmpegTime(_inPoint.Value)} -to {FormatFfmpegTime(_outPoint.Value)} -i \"{EscapePath(_sourcePath)}\" -c:v libx265 -crf {crf} -preset {preset} -c:a copy \"{EscapePath(outputPath)}\"";
+        return (command, true);
+    }
+
     private void UpdateCommandOptionsUi()
     {
-        var isGifMode = GetSelectedCommandMode() == FfmpegCommandMode.Gif;
+        var mode = GetSelectedCommandMode();
+        var isGifMode = mode == FfmpegCommandMode.Gif;
+        var isEncodeMode = mode == FfmpegCommandMode.Encode;
+        EncodeOptionsPanel.Visibility = isEncodeMode ? Visibility.Visible : Visibility.Collapsed;
+        EncodeOptionsPanel.IsEnabled = isEncodeMode;
+        GifOptionsPanel.Visibility = isEncodeMode ? Visibility.Collapsed : Visibility.Visible;
         GifOptionsPanel.IsEnabled = isGifMode;
         GifOptionsPanel.Opacity = isGifMode ? 1.0 : 0.55;
     }
 
     private string GetWaitingCommandMessage()
     {
-        return GetSelectedCommandMode() == FfmpegCommandMode.Gif
-            ? "IN / OUTを設定するとGIF生成コマンドを生成します"
-            : "IN / OUTを設定するとffmpegコマンドを生成します";
+        return GetSelectedCommandMode() switch
+        {
+            FfmpegCommandMode.Encode => "IN / OUTを設定するとH.265 Encodeコマンドを生成します",
+            FfmpegCommandMode.Gif => "IN / OUTを設定するとGIF生成コマンドを生成します",
+            _ => "IN / OUTを設定するとffmpegコマンドを生成します"
+        };
     }
 
     private FfmpegCommandMode GetSelectedCommandMode()
     {
-        return CommandModeComboBox.SelectedIndex == 1
-            ? FfmpegCommandMode.Gif
-            : FfmpegCommandMode.Cut;
+        return CommandModeComboBox.SelectedIndex switch
+        {
+            1 => FfmpegCommandMode.Encode,
+            2 => FfmpegCommandMode.Gif,
+            _ => FfmpegCommandMode.Cut
+        };
     }
 
     private bool TryGetGifFps(out int fps)
@@ -670,6 +901,7 @@ public partial class MainWindow : Window
     private enum FfmpegCommandMode
     {
         Cut,
+        Encode,
         Gif
     }
 }
